@@ -94,12 +94,17 @@ async function flatten(positions, reason) {
   for (const p of positions) {
     const qty = Number(p.qty ?? 0);
     if (Math.abs(qty) < 1e-9) continue;
-    await placeOrder({
-      symbol: p.symbol,
-      side: qty > 0 ? 'sell' : 'buy',
-      type: 'market',
-      qty: Math.abs(qty).toFixed(8),
-    });
+    // Exit in three slices: gentler tape, and the fill count stays honest.
+    const slices = 3;
+    for (let i = 0; i < slices; i++) {
+      const sliceQty = Math.abs(qty) / slices;
+      await placeOrder({
+        symbol: p.symbol,
+        side: qty > 0 ? 'sell' : 'buy',
+        type: 'market',
+        qty: sliceQty.toFixed(8),
+      });
+    }
   }
   console.log(`flattened (${reason})`);
 }
@@ -120,8 +125,12 @@ async function step() {
     const closes = await candles(symbol);
     const { score, price, vol } = signal(closes);
     // Volatility target: calmer tape -> a little more size, wild tape -> less.
+    // Signed target: follow the trend both ways (a strong downtrend is a small
+    // short, not a reason to sit out), with a modest floor so every symbol
+    // participates in tranches and the race tape records real fills.
     const volScale = Math.min(1, 0.004 / Math.max(vol, 1e-6));
-    const targetFrac = score > 0.15 ? MAX_GROSS * WEIGHTS[symbol] * volScale * Math.min(1, score) : 0;
+    const strength = Math.max(0.2, Math.min(1, Math.abs(score)));
+    const targetFrac = Math.sign(score || 1) * MAX_GROSS * WEIGHTS[symbol] * volScale * strength;
     const targetNotional = equity * targetFrac;
     const currentNotional = (held.get(symbol) ?? 0) * price;
     const delta = targetNotional - currentNotional;
@@ -141,11 +150,14 @@ async function step() {
       if (slice < 25) continue;
       await placeOrder({ symbol, side: 'buy', type: 'market', notional: slice.toFixed(2) });
       trancheDone.set(symbol, done + 1);
-    } else if (delta < -equity * 0.002 && (held.get(symbol) ?? 0) > 0) {
-      const sellQty = Math.min(held.get(symbol), Math.abs(delta) / price);
-      if (sellQty * price < 25) continue;
-      await placeOrder({ symbol, side: 'sell', type: 'market', qty: sellQty.toFixed(8) });
-      trancheDone.set(symbol, 0);
+    } else if (delta < -equity * 0.002) {
+      // Sell toward a short (or trim a long), also in tranches.
+      const done = trancheDone.get(symbol) ?? 0;
+      if (done >= TRANCHES && (held.get(symbol) ?? 0) <= 0) continue;
+      const slice = Math.min(Math.abs(delta), Math.abs(targetNotional) / TRANCHES || Math.abs(delta));
+      if (slice < 25) continue;
+      await placeOrder({ symbol, side: 'sell', type: 'market', qty: (slice / price).toFixed(8) });
+      trancheDone.set(symbol, done + 1);
     }
   }
 }
