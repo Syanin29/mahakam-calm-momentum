@@ -127,6 +127,12 @@ async function step() {
     const delta = targetNotional - currentNotional;
     console.log(`  ${symbol} price=${price} score=${score.toFixed(3)} vol15m=${vol.toFixed(5)} target=$${targetNotional.toFixed(0)} held=$${currentNotional.toFixed(0)}`);
 
+    // Skip entries when the tape is too wild for gamma=10: a 15m vol above
+    // 0.8% makes the variance penalty dwarf any plausible trend edge.
+    if (vol > 0.008) {
+      console.log(`  ${symbol} skipped: vol15m ${vol.toFixed(5)} above calm threshold`);
+      continue;
+    }
     if (delta > equity * 0.002) {
       // Enter in tranches across ticks: many small fills, no single big bet.
       const done = trancheDone.get(symbol) ?? 0;
